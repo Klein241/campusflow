@@ -131,6 +131,46 @@ const MCP_TOOLS = [
         },
     },
     {
+        name: 'get_lesson',
+        description: 'Obtenir le contenu textuel complet et les exercices d\'une leçon publiée',
+        permission: 'read:curriculum',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                lesson_id: { type: 'string', description: 'UUID de la leçon' },
+            },
+            required: ['lesson_id'],
+        },
+    },
+    {
+        name: 'search_published_lessons',
+        description: 'Rechercher des leçons publiées par mot-clé ou matière',
+        permission: 'read:curriculum',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                query: { type: 'string', description: 'Mot-clé ou thème' },
+                subject_id: { type: 'string' },
+                class_id: { type: 'string' },
+                limit: { type: 'number' },
+            },
+            required: ['query'],
+        },
+    },
+    {
+        name: 'get_formation_curriculum',
+        description: 'Récupérer le cursus complet structuré d\'une formation/matière en un appel',
+        permission: 'read:curriculum',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                subject_id: { type: 'string' },
+                class_id: { type: 'string' },
+                include_content: { type: 'boolean' },
+            },
+        },
+    },
+    {
         name: 'list_exercises',
         description: 'Lister les exercices d\'une leçon ou d\'un chapitre',
         permission: 'read:curriculum',
@@ -1369,22 +1409,37 @@ async function executeTool(toolName: string, args: Record<string, unknown>, agen
             const targetOrgId = agent.isSuperadmin ? ((args.org_id as string) || agent.orgId) : agent.orgId;
             let query = supabase
                 .from('classrooms')
-                .select('id, name, cycle, level, capacity, organization_id')
+                .select('id, name, cycle, level, capacity, is_active, organization_id, frais_scolarite, tuition_fee, duree_mois, training_duration, rhythm, poster_url, description, schedule_config, organizations(id, name, slug, logo_url, city, country)')
                 .order('name');
             if (targetOrgId) {
                 query = query.eq('organization_id', targetOrgId);
             }
             const { data, error } = await query;
             if (error) throw { code: -32002, message: error.message };
-            return { classes: data || [], total: (data || []).length };
+            const normalized = (data || []).map((c: Record<string, any>) => {
+                const fee = Number(c.tuition_fee ?? c.frais_scolarite ?? 0) || 0;
+                const orgObj = Array.isArray(c.organizations) ? c.organizations[0] : c.organizations;
+                return {
+                    ...c,
+                    tuition_fee: fee,
+                    frais_scolarite: fee,
+                    is_free: fee <= 0,
+                    pricing_type: fee > 0 ? 'paid' : 'free',
+                    price_label: fee > 0 ? `${fee.toLocaleString('fr-FR')} FCFA` : 'Gratuit',
+                    duration_label: c.training_duration || (c.duree_mois ? `${c.duree_mois} mois` : c.cycle || null),
+                    organization_name: orgObj?.name || null,
+                    school_slug: orgObj?.slug || null,
+                };
+            });
+            return { classes: normalized, total: normalized.length };
         }
 
         // ── LIST SUBJECTS ───────────────────────────────────────────────────
         case 'list_subjects': {
-            const targetOrgId = (args.org_id as string) || agent.orgId;
+            const targetOrgId = agent.isSuperadmin ? ((args.org_id as string) || agent.orgId) : agent.orgId;
             let query = supabase
                 .from('subjects')
-                .select('id, name, code, coefficient, classroom_id, organization_id, classrooms(name)')
+                .select('id, name, code, coefficient, classroom_id, organization_id, classrooms(id, name, cycle, tuition_fee, frais_scolarite, duree_mois, training_duration, rhythm, poster_url, description)')
                 .order('name');
             if (targetOrgId) {
                 query = query.eq('organization_id', targetOrgId);
@@ -1394,7 +1449,24 @@ async function executeTool(toolName: string, args: Record<string, unknown>, agen
             }
             const { data, error } = await query;
             if (error) throw { code: -32002, message: error.message };
-            return { subjects: data || [], total: (data || []).length };
+            const enriched = (data || []).map((s: Record<string, any>) => {
+                const cls = Array.isArray(s.classrooms) ? s.classrooms[0] : s.classrooms;
+                const fee = Number(cls?.tuition_fee ?? cls?.frais_scolarite ?? 0) || 0;
+                return {
+                    ...s,
+                    classroom_name: cls?.name || null,
+                    tuition_fee: fee,
+                    frais_scolarite: fee,
+                    is_free: fee <= 0,
+                    pricing_type: fee > 0 ? 'paid' : 'free',
+                    price_label: fee > 0 ? `${fee.toLocaleString('fr-FR')} FCFA` : 'Gratuit',
+                    duree_mois: cls?.duree_mois || null,
+                    training_duration: cls?.training_duration || null,
+                    rhythm: cls?.rhythm || null,
+                    description: cls?.description || null,
+                };
+            });
+            return { subjects: enriched, total: enriched.length };
         }
 
         // ── LIST CHAPTERS ───────────────────────────────────────────────────
@@ -1466,6 +1538,194 @@ async function executeTool(toolName: string, args: Record<string, unknown>, agen
                 exercises: exercisesMap[l.id as string] || [],
             }));
             return { lessons, total: lessons.length };
+        }
+
+        // ── GET LESSON ──────────────────────────────────────────────────────
+        case 'get_lesson': {
+            if (!args.lesson_id) throw { code: -32602, message: 'lesson_id requis' };
+            const lessonId = String(args.lesson_id);
+            const { data: les, error } = await supabase
+                .from('lessons')
+                .select('id, title, content, content_original, language, position, estimated_minutes, status, chapter_id, organization_id, chapters(id, title, subject_id, subjects(id, name, classroom_id, organization_id))')
+                .eq('id', lessonId)
+                .single();
+            if (error || !les) throw { code: -32002, message: error?.message || 'Leçon introuvable' };
+            const ch = Array.isArray(les.chapters) ? les.chapters[0] : les.chapters;
+            const subj = Array.isArray(ch?.subjects) ? ch.subjects[0] : ch?.subjects;
+            const lessonOrgId = les.organization_id || subj?.organization_id || null;
+            if (!agent.isSuperadmin && agent.orgId && lessonOrgId && lessonOrgId !== agent.orgId) {
+                throw { code: -32003, message: 'Accès refusé : cette leçon appartient à un autre établissement' };
+            }
+            const { data: exList } = await supabase
+                .from('exercises')
+                .select('id, lesson_id, chapter_id, title, type, questions, max_score, duration_minutes, created_at')
+                .eq('lesson_id', lessonId)
+                .order('created_at');
+            return {
+                lesson: {
+                    id: les.id,
+                    title: les.title,
+                    content: les.content,
+                    content_original: les.content_original || null,
+                    language: les.language || 'fr',
+                    position: les.position,
+                    order_index: les.position,
+                    estimated_minutes: les.estimated_minutes || 15,
+                    duration_minutes: les.estimated_minutes || 15,
+                    status: les.status || 'published',
+                    chapter_id: les.chapter_id,
+                    chapter_title: ch?.title || null,
+                    subject_id: subj?.id || null,
+                    subject_name: subj?.name || null,
+                    exercises: exList || [],
+                    exercises_count: (exList || []).length,
+                },
+            };
+        }
+
+        // ── SEARCH PUBLISHED LESSONS ────────────────────────────────────────
+        case 'search_published_lessons': {
+            const rawQuery = String(args.query || '').trim();
+            if (!rawQuery) throw { code: -32602, message: 'query requis' };
+            const limit = Math.min(Math.max(1, Number(args.limit) || 10), 30);
+            const targetOrgId = agent.isSuperadmin ? ((args.org_id as string) || agent.orgId) : agent.orgId;
+            let q = supabase
+                .from('lessons')
+                .select('id, title, content, position, estimated_minutes, status, chapter_id, chapters!inner(id, title, subject_id, subjects!inner(id, name, classroom_id, organization_id))')
+                .or(`title.ilike.%${rawQuery}%,content.ilike.%${rawQuery}%`)
+                .limit(limit);
+            if (targetOrgId) q = q.eq('chapters.subjects.organization_id', targetOrgId);
+            if (args.subject_id) q = q.eq('chapters.subject_id', String(args.subject_id));
+            if (args.class_id) q = q.eq('chapters.subjects.classroom_id', String(args.class_id));
+            const { data, error } = await q;
+            if (error) throw { code: -32002, message: error.message };
+            const rows = (data || []).map((l: Record<string, any>) => {
+                const ch = Array.isArray(l.chapters) ? l.chapters[0] : l.chapters;
+                const subj = Array.isArray(ch?.subjects) ? ch.subjects[0] : ch?.subjects;
+                return {
+                    id: l.id,
+                    title: l.title,
+                    excerpt: String(l.content || '').slice(0, 400),
+                    estimated_minutes: l.estimated_minutes || 15,
+                    status: l.status || 'published',
+                    chapter_id: l.chapter_id,
+                    chapter_title: ch?.title || null,
+                    subject_id: subj?.id || null,
+                    subject_name: subj?.name || null,
+                    classroom_id: subj?.classroom_id || null,
+                };
+            });
+            return { query: rawQuery, lessons: rows, total: rows.length };
+        }
+
+        // ── GET FORMATION CURRICULUM ────────────────────────────────────────
+        case 'get_formation_curriculum': {
+            if (!args.subject_id && !args.class_id) {
+                throw { code: -32602, message: 'subject_id ou class_id requis' };
+            }
+            const includeContent = Boolean(args.include_content);
+            const targetOrgId = agent.isSuperadmin ? ((args.org_id as string) || agent.orgId) : agent.orgId;
+
+            let subQ = supabase
+                .from('subjects')
+                .select('id, name, code, coefficient, classroom_id, organization_id, classrooms(id, name, cycle, tuition_fee, frais_scolarite, duree_mois, training_duration, rhythm, poster_url, description)');
+            if (args.subject_id) subQ = subQ.eq('id', String(args.subject_id));
+            else subQ = subQ.eq('classroom_id', String(args.class_id));
+            const { data: subRows } = await subQ.limit(1);
+            const subjectObj = subRows?.[0] || null;
+            const resolvedSubjectId = subjectObj?.id || (args.subject_id ? String(args.subject_id) : null);
+            const subOrgId = subjectObj?.organization_id || targetOrgId;
+            if (!agent.isSuperadmin && agent.orgId && subOrgId && subOrgId !== agent.orgId) {
+                throw { code: -32003, message: 'Accès refusé : cette formation appartient à un autre établissement' };
+            }
+
+            let orgInfo = null;
+            if (subOrgId) {
+                const { data: orgData } = await supabase
+                    .from('organizations')
+                    .select('id, name, slug, type, city, country, logo_url')
+                    .eq('id', subOrgId)
+                    .single();
+                orgInfo = orgData || null;
+            }
+
+            const cls = Array.isArray(subjectObj?.classrooms) ? subjectObj.classrooms[0] : subjectObj?.classrooms;
+            const fee = Number(cls?.tuition_fee ?? cls?.frais_scolarite ?? 0) || 0;
+
+            const { data: rawChapters } = resolvedSubjectId
+                ? await supabase
+                      .from('chapters')
+                      .select('id, title, description, position, status, period_name, unlock_date, lock_date, is_drip_locked')
+                      .eq('subject_id', resolvedSubjectId)
+                      .order('position')
+                : { data: [] };
+
+            const chapterIds = (rawChapters || []).map((c: any) => c.id);
+            const lessonSelect = includeContent
+                ? 'id, title, content, position, estimated_minutes, status, chapter_id, language'
+                : 'id, title, position, estimated_minutes, status, chapter_id, language';
+            const { data: allLessons } = chapterIds.length > 0
+                ? await supabase.from('lessons').select(lessonSelect).in('chapter_id', chapterIds).order('position')
+                : { data: [] };
+
+            const lessonIds = (allLessons || []).map((l: any) => l.id);
+            const { data: exRows } = lessonIds.length > 0
+                ? await supabase
+                      .from('exercises')
+                      .select('id, lesson_id, chapter_id, title, type, questions, max_score, duration_minutes')
+                      .in('lesson_id', lessonIds)
+                : { data: [] };
+
+            const exMap: Record<string, any[]> = {};
+            for (const ex of exRows || []) {
+                if (!exMap[ex.lesson_id]) exMap[ex.lesson_id] = [];
+                exMap[ex.lesson_id].push(ex);
+            }
+
+            const lessonsByChap: Record<string, any[]> = {};
+            let totalMinutes = 0;
+            let totalExercises = 0;
+            for (const l of allLessons || []) {
+                const exs = exMap[l.id] || [];
+                const mins = Number(l.estimated_minutes) || 15;
+                totalMinutes += mins;
+                totalExercises += exs.length;
+                if (!lessonsByChap[l.chapter_id]) lessonsByChap[l.chapter_id] = [];
+                lessonsByChap[l.chapter_id].push({
+                    ...l,
+                    order_index: l.position,
+                    duration_minutes: mins,
+                    exercises_count: exs.length,
+                    exercises: exs,
+                });
+            }
+
+            const chapters = (rawChapters || []).map((ch: any) => ({
+                ...ch,
+                order_index: ch.position,
+                lessons: lessonsByChap[ch.id] || [],
+            }));
+
+            return {
+                organization: orgInfo,
+                subject: subjectObj,
+                classroom: cls || null,
+                pricing: {
+                    tuition_fee: fee,
+                    is_free: fee <= 0,
+                    pricing_type: fee > 0 ? 'paid' : 'free',
+                    price_label: fee > 0 ? `${fee.toLocaleString('fr-FR')} FCFA` : 'Gratuit',
+                },
+                duration_label: cls?.training_duration || (cls?.duree_mois ? `${cls.duree_mois} mois` : null),
+                rhythm: cls?.rhythm || null,
+                stats: {
+                    chapters_count: chapters.length,
+                    lessons_count: (allLessons || []).length,
+                    exercises_count: totalExercises,
+                    total_duration_minutes: totalMinutes,
+                },
+                chapters,
+            };
         }
 
         // ── LIST EXERCISES ───────────────────────────────────────────────────

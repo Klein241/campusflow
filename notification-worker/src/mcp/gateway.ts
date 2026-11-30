@@ -50,6 +50,19 @@ const WORKER_MCP_TOOLS = [
         },
     },
     {
+        name: 'get_formation_curriculum',
+        description: 'Récupérer le cursus complet structuré d\'une formation/matière (école, classe/tarif/durée, chapitres, leçons et exercices). Utiliser include_content=false pour un aperçu rapide et charger les leçons à la demande via get_lesson.',
+        permission: 'read:curriculum',
+        inputSchema: {
+            type: 'object',
+            properties: {
+                subject_id: { type: 'string', description: 'UUID de la matière / formation' },
+                class_id: { type: 'string', description: 'UUID de la classe / formation (optionnel)' },
+                include_content: { type: 'boolean', description: 'Inclure le contenu complet des leçons (défaut: false pour un chargement léger)' },
+            },
+        },
+    },
+    {
         name: 'list_exercises',
         description: 'Lister les exercices d\'une leçon ou d\'un chapitre',
         permission: 'read:curriculum',
@@ -1468,7 +1481,7 @@ async function handleMcpGateway(request: Request, env: Env): Promise<Response> {
             if (t.name === 'translate_content' && (permissions.includes('translate:content') || permissions.includes('write:curriculum'))) return true;
             // Délégation Chat Dame SKY (Claude / MANUS) : accès aux cours publiés et au chat
             if (permissions.includes('chat:dame_sky')) {
-                if (['list_subjects', 'list_chapters', 'list_lessons', 'get_lesson', 'search_published_lessons', 'list_exercises', 'list_chat_messages', 'send_chat_message', 'list_forms', 'list_supported_languages', 'get_org_info', 'list_classes', 'create_class', 'update_class', 'delete_class', 'list_library_items'].includes(t.name)) {
+                if (['list_subjects', 'list_chapters', 'list_lessons', 'get_lesson', 'search_published_lessons', 'get_formation_curriculum', 'list_exercises', 'list_chat_messages', 'send_chat_message', 'list_forms', 'list_supported_languages', 'get_org_info', 'list_classes', 'create_class', 'update_class', 'delete_class', 'list_library_items'].includes(t.name)) {
                     return true;
                 }
             }
@@ -1506,7 +1519,7 @@ async function handleMcpGateway(request: Request, env: Env): Promise<Response> {
         if (!isAllowed) {
             if (toolName === 'list_supported_languages' || toolName === 'get_org_info' || toolName === 'list_classes') {
                 isAllowed = true;
-            } else if (permissions.includes('chat:dame_sky') && ['list_subjects', 'list_chapters', 'list_lessons', 'get_lesson', 'search_published_lessons', 'list_exercises', 'list_chat_messages', 'send_chat_message', 'list_forms', 'list_library_items'].includes(toolName)) {
+            } else if (permissions.includes('chat:dame_sky') && ['list_subjects', 'list_chapters', 'list_lessons', 'get_lesson', 'search_published_lessons', 'get_formation_curriculum', 'list_exercises', 'list_chat_messages', 'send_chat_message', 'list_forms', 'list_library_items'].includes(toolName)) {
                 isAllowed = true;
             } else if (toolName === 'translate_content') {
                 isAllowed = permissions.includes('translate:content') || permissions.includes('write:curriculum') || permissions.includes('write:exercises');

@@ -27,6 +27,10 @@ import { fetchSkyPoints, deductSkyPoints } from '@/lib/sky-points-service';
 
 const FREE_MCP_KEYS_LIMIT = 2;
 const EXTRA_MCP_KEY_COST = 350;
+const WORKER_URL =
+    process.env.NEXT_PUBLIC_NOTIFICATION_WORKER_URL ||
+    process.env.NEXT_PUBLIC_WORKER_URL ||
+    'https://campusflow-worker.kleintaptue1.workers.dev';
 
 // ── Types ────────────────────────────────────────────────────────
 interface AgentKey {
@@ -301,8 +305,9 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
         if (!newKeyName.trim()) { toast.error('Donnez un nom à cet agent IA'); return; }
         if (newKeyPerms.length === 0) { toast.error('Sélectionnez au moins une permission'); return; }
 
-        // Règle : Quota de 2 clés gratuites max, au-delà = 350 Shy Points
-        const isPaidKey = agentKeys.length >= FREE_MCP_KEYS_LIMIT;
+        // Règle : Quota de 2 clés actives gratuites max, au-delà = 350 Shy Points
+        const activeKeysCount = agentKeys.filter(k => k.is_active).length;
+        const isPaidKey = activeKeysCount >= FREE_MCP_KEYS_LIMIT;
 
         if (isPaidKey) {
             let uid = currentUserId || SessionManager.get()?.profile_id;
@@ -377,24 +382,88 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
         }
     };
 
-    // Revoke key
+    // Helper : appelle le Worker Cloudflare (Service Role Supabase + synchronisation D1)
+    const callWorkerKeyAction = async (action: 'revoke' | 'delete', keyId: string): Promise<boolean> => {
+        try {
+            const { data: { session: authSession } } = await supabase.auth.getSession();
+            const token = authSession?.access_token;
+            if (!token || !WORKER_URL) return false;
+            const res = await fetch(`${WORKER_URL}/api/admin/mcp-key/${action}`, {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${token}`,
+                },
+                body: JSON.stringify({ key_id: keyId }),
+            });
+            return res.ok;
+        } catch {
+            return false;
+        }
+    };
+
+    // Revoke key (désactive la clé)
     const handleRevokeKey = async (keyId: string, keyName: string) => {
         if (!confirm(`Révoquer la clé "${keyName}" ? L'agent ne pourra plus se connecter immédiatement.`)) return;
         try {
-            // Try RPC first
-            const { error: rpcError } = await supabase.rpc('revoke_ai_agent_key', { p_key_id: keyId });
-            if (rpcError) {
-                // Fallback: direct update (works for admin dashboard since service_role bypass RLS)
-                const { error: updateError } = await supabase
-                    .from('ai_agent_keys')
-                    .update({ is_active: false, updated_at: new Date().toISOString() })
-                    .eq('id', keyId);
-                if (updateError) throw updateError;
+            // 1. Tenter via le Worker (met à jour Supabase ET D1 simultanément)
+            const workerOk = await callWorkerKeyAction('revoke', keyId);
+
+            if (!workerOk) {
+                // 2. Fallback RPC Supabase
+                const { error: rpcError } = await supabase.rpc('revoke_ai_agent_key', { p_key_id: keyId });
+                if (rpcError) {
+                    // 3. Fallback UPDATE direct avec .select('id') pour détecter un blocage RLS à 0 ligne
+                    const { data: updatedRows, error: updateError } = await supabase
+                        .from('ai_agent_keys')
+                        .update({ is_active: false, updated_at: new Date().toISOString() })
+                        .eq('id', keyId)
+                        .select('id');
+                    if (updateError) throw updateError;
+                    if (!updatedRows || updatedRows.length === 0) {
+                        throw new Error('Permissions insuffisantes pour révoquer cette clé (RLS / propriétaire requis).');
+                    }
+                }
             }
+
             toast.success('🔒 Clé révoquée — l\'agent ne peut plus se connecter.');
             await loadData();
         } catch (e: any) {
             toast.error(e.message || 'Erreur lors de la révocation');
+        }
+    };
+
+    // Delete key permanently (supprime la clé et ses logs)
+    const handleDeleteKey = async (keyId: string, keyName: string) => {
+        if (!confirm(`Supprimer définitivement la clé MCP "${keyName}" et son historique ? Cette action est irréversible.`)) return;
+        try {
+            // 1. Tenter via le Worker (supprime dans Supabase ET dans D1)
+            const workerOk = await callWorkerKeyAction('delete', keyId);
+
+            if (!workerOk) {
+                // 2. Fallback RPC delete_ai_agent_key
+                const { error: rpcError } = await supabase.rpc('delete_ai_agent_key', { p_key_id: keyId });
+                if (rpcError) {
+                    // 3. Fallback DELETE direct avec .select('id') pour détecter un blocage RLS à 0 ligne
+                    await supabase.from('ai_pending_actions').delete().eq('agent_key_id', keyId);
+                    await supabase.from('ai_agent_logs').delete().eq('agent_key_id', keyId);
+                    const { data: deletedRows, error: delError } = await supabase
+                        .from('ai_agent_keys')
+                        .delete()
+                        .eq('id', keyId)
+                        .select('id');
+                    if (delError) throw delError;
+                    if (!deletedRows || deletedRows.length === 0) {
+                        throw new Error('Impossible de supprimer cette clé : permissions insuffisantes (exécutez la migration 082 ou déployez le Worker).');
+                    }
+                }
+            }
+
+            if (selectedKeyId === keyId) setSelectedKeyId(null);
+            toast.success(`🗑️ Clé "${keyName}" supprimée définitivement.`);
+            await loadData();
+        } catch (e: any) {
+            toast.error(e.message || 'Erreur lors de la suppression');
         }
     };
 
@@ -545,22 +614,25 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
             {subTab === 'keys' && (
                 <div className="space-y-4">
                     {/* Quota & Shy Points Banner */}
+                    {(() => {
+                        const activeKeysCount = agentKeys.filter(k => k.is_active).length;
+                        return (
                     <div className="flex flex-wrap items-center justify-between gap-3 p-3.5 rounded-2xl bg-white/[0.03] border border-white/10 text-xs">
                         <div className="flex items-center gap-2 flex-wrap">
                             <Key className="w-4 h-4 text-indigo-400" />
                             <span className="font-semibold text-slate-200">
                                 Clés API MCP :{' '}
-                                <span className={agentKeys.length >= FREE_MCP_KEYS_LIMIT ? 'text-amber-400 font-bold' : 'text-emerald-400 font-bold'}>
-                                    {agentKeys.length}/{FREE_MCP_KEYS_LIMIT} gratuites
+                                <span className={activeKeysCount >= FREE_MCP_KEYS_LIMIT ? 'text-amber-400 font-bold' : 'text-emerald-400 font-bold'}>
+                                    {activeKeysCount}/{FREE_MCP_KEYS_LIMIT} gratuites
                                 </span>
                             </span>
-                            {agentKeys.length >= FREE_MCP_KEYS_LIMIT ? (
+                            {activeKeysCount >= FREE_MCP_KEYS_LIMIT ? (
                                 <span className="text-[10px] bg-amber-500/15 text-amber-300 border border-amber-500/30 px-2 py-0.5 rounded-full font-medium flex items-center gap-1">
                                     <Coins className="w-3 h-3 text-amber-400" /> +{EXTRA_MCP_KEY_COST} Shy Pts / clé additionnelle
                                 </span>
                             ) : (
                                 <span className="text-[10px] bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 px-2 py-0.5 rounded-full font-medium">
-                                    {FREE_MCP_KEYS_LIMIT - agentKeys.length} restante(s) sans frais
+                                    {FREE_MCP_KEYS_LIMIT - activeKeysCount} restante(s) sans frais
                                 </span>
                             )}
                         </div>
@@ -571,6 +643,8 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
                             </div>
                         )}
                     </div>
+                        );
+                    })()}
 
                     {/* Create button */}
                     {!showCreateForm && !createdKey && (
@@ -579,7 +653,7 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
                             className="w-full flex items-center justify-center gap-2 py-3 border-2 border-dashed border-indigo-500/40 rounded-xl text-indigo-400 hover:border-indigo-400 hover:text-indigo-300 hover:bg-indigo-500/5 transition font-medium text-sm"
                         >
                             <Plus className="w-5 h-5" />
-                            {agentKeys.length >= FREE_MCP_KEYS_LIMIT 
+                            {agentKeys.filter(k => k.is_active).length >= FREE_MCP_KEYS_LIMIT 
                                 ? `Autoriser un nouveau Sky Agent (${EXTRA_MCP_KEY_COST} Shy Points)` 
                                 : 'Autoriser un nouveau Sky Agent (Gratuit)'}
                         </button>
@@ -792,7 +866,7 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
                             </div>
 
                             {/* Notice Quota & Coût */}
-                            {agentKeys.length >= FREE_MCP_KEYS_LIMIT && (
+                            {agentKeys.filter(k => k.is_active).length >= FREE_MCP_KEYS_LIMIT && (
                                 <div className="p-3.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs flex items-start gap-2.5">
                                     <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-amber-400" />
                                     <div className="space-y-1">
@@ -800,7 +874,7 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
                                             Création payante — Quota gratuit de {FREE_MCP_KEYS_LIMIT} clés atteint
                                         </p>
                                         <p className="text-amber-300/80 leading-relaxed">
-                                            Vous avez déjà {agentKeys.length} clé(s) active(s). La création de cette clé déduira <strong>{EXTRA_MCP_KEY_COST} Shy Points</strong> de votre solde.
+                                            Vous avez déjà {agentKeys.filter(k => k.is_active).length} clé(s) active(s). La création de cette clé déduira <strong>{EXTRA_MCP_KEY_COST} Shy Points</strong> de votre solde.
                                             {adminPoints !== null && (
                                                 <span className="block mt-1 font-semibold text-white">
                                                     Votre solde : {adminPoints} points {adminPoints < EXTRA_MCP_KEY_COST ? '⚠️ (Solde insuffisant)' : '✓ (Solde suffisant)'}
@@ -819,7 +893,7 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
                                     className="flex items-center gap-2 px-5 py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-xl text-sm font-semibold transition"
                                 >
                                     {creating ? <Loader2 className="w-4 h-4 animate-spin" /> : <Key className="w-4 h-4" />}
-                                    {creating ? 'Création...' : (agentKeys.length >= FREE_MCP_KEYS_LIMIT ? `Générer la clé (${EXTRA_MCP_KEY_COST} Shy Pts)` : 'Générer la clé (Gratuit)')}
+                                    {creating ? 'Création...' : (agentKeys.filter(k => k.is_active).length >= FREE_MCP_KEYS_LIMIT ? `Générer la clé (${EXTRA_MCP_KEY_COST} Shy Pts)` : 'Générer la clé (Gratuit)')}
                                 </button>
                                 <button
                                     onClick={() => { setShowCreateForm(false); resetCreateForm(); }}
@@ -848,6 +922,7 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
                                     isExpanded={selectedKeyId === key.id}
                                     onToggle={() => setSelectedKeyId(selectedKeyId === key.id ? null : key.id)}
                                     onRevoke={() => handleRevokeKey(key.id, key.name)}
+                                    onDelete={() => handleDeleteKey(key.id, key.name)}
                                     permissionCatalog={permissionCatalog}
                                 />
                             ))}
@@ -1074,6 +1149,7 @@ function AgentKeyCard({
     isExpanded,
     onToggle,
     onRevoke,
+    onDelete,
     permissionCatalog,
 }: {
     agentKey: AgentKey;
@@ -1081,6 +1157,7 @@ function AgentKeyCard({
     isExpanded: boolean;
     onToggle: () => void;
     onRevoke: () => void;
+    onDelete: () => void;
     permissionCatalog: PermissionCatalog[];
 }) {
     const successCount = logs.filter(l => l.status === 'success').length;
@@ -1168,16 +1245,25 @@ function AgentKeyCard({
                         </p>
                     )}
 
-                    {/* Revoke */}
-                    {agentKey.is_active && (
+                    {/* Revoke & Delete */}
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                        {agentKey.is_active && (
+                            <button
+                                onClick={onRevoke}
+                                className="flex items-center gap-2 px-4 py-2 bg-amber-500/15 hover:bg-amber-500/25 border border-amber-500/30 text-amber-300 rounded-xl text-sm font-medium transition"
+                            >
+                                <Ban className="w-4 h-4" />
+                                Révoquer cette clé
+                            </button>
+                        )}
                         <button
-                            onClick={onRevoke}
+                            onClick={onDelete}
                             className="flex items-center gap-2 px-4 py-2 bg-red-600/20 hover:bg-red-600/30 border border-red-600/30 text-red-400 rounded-xl text-sm font-medium transition"
                         >
                             <Trash2 className="w-4 h-4" />
-                            Révoquer cette clé
+                            Supprimer définitivement
                         </button>
-                    )}
+                    </div>
                 </div>
             )}
         </div>

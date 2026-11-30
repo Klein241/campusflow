@@ -469,6 +469,90 @@ export default {
                 }
             }
 
+            // ── Admin : Révocation / Suppression sécurisée d'une clé MCP (Supabase + D1) ──
+            if ((pathname === '/api/admin/mcp-key/revoke' || pathname === '/api/admin/mcp-key/delete') && method === 'POST') {
+                try {
+                    const authHeader = request.headers.get('Authorization') || '';
+                    const userJwt = authHeader.replace(/^Bearer\s+/i, '').trim();
+                    if (!userJwt) {
+                        return jsonResponse({ error: 'Authentification requise' }, 401);
+                    }
+
+                    const body = await request.json().catch(() => ({})) as any;
+                    const keyId = String(body?.key_id || '').trim();
+                    if (!keyId) {
+                        return jsonResponse({ error: 'key_id requis' }, 400);
+                    }
+
+                    if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_KEY) {
+                        return jsonResponse({ error: 'Configuration Supabase manquante sur le Worker' }, 500);
+                    }
+
+                    // 1. Vérifier le JWT utilisateur auprès de Supabase Auth
+                    const userRes = await fetch(`${env.SUPABASE_URL}/auth/v1/user`, {
+                        headers: {
+                            'apikey': env.SUPABASE_SERVICE_KEY,
+                            'Authorization': `Bearer ${userJwt}`,
+                        },
+                        signal: AbortSignal.timeout(5000),
+                    });
+                    if (!userRes.ok) {
+                        return jsonResponse({ error: 'Session expirée ou invalide' }, 401);
+                    }
+                    const authUser = await userRes.json() as { id?: string };
+                    if (!authUser?.id) {
+                        return jsonResponse({ error: 'Utilisateur non identifié' }, 401);
+                    }
+
+                    // 2. Récupérer la clé MCP cible
+                    const keyRows = await fetchSupabaseRest(env, `ai_agent_keys?id=eq.${encodeURIComponent(keyId)}&select=id,organization_id,is_superadmin`);
+                    const targetKey = keyRows?.[0];
+                    if (!targetKey) {
+                        return jsonResponse({ error: 'Clé introuvable' }, 404);
+                    }
+
+                    // 3. Vérifier les droits : platform_admin OU owner_id de l'organisation
+                    const platformAdmins = await fetchSupabaseRest(env, `platform_admins?user_id=eq.${encodeURIComponent(authUser.id)}&select=id&limit=1`);
+                    const isPlatformAdmin = Array.isArray(platformAdmins) && platformAdmins.length > 0;
+
+                    let isAllowed = isPlatformAdmin;
+                    if (!isAllowed && !targetKey.is_superadmin && targetKey.organization_id) {
+                        const orgRows = await fetchSupabaseRest(env, `organizations?id=eq.${encodeURIComponent(targetKey.organization_id)}&owner_id=eq.${encodeURIComponent(authUser.id)}&select=id&limit=1`);
+                        isAllowed = Array.isArray(orgRows) && orgRows.length > 0;
+                    }
+
+                    if (!isAllowed) {
+                        return jsonResponse({ error: 'Accès refusé pour cette clé MCP' }, 403);
+                    }
+
+                    const isDelete = pathname.endsWith('/delete');
+                    if (isDelete) {
+                        await fetchSupabaseRest(env, `ai_pending_actions?agent_key_id=eq.${encodeURIComponent(keyId)}`, { method: 'DELETE' }).catch(() => null);
+                        await fetchSupabaseRest(env, `ai_agent_logs?agent_key_id=eq.${encodeURIComponent(keyId)}`, { method: 'DELETE' }).catch(() => null);
+                        await fetchSupabaseRestOrThrow(env, `ai_agent_keys?id=eq.${encodeURIComponent(keyId)}`, { method: 'DELETE' });
+
+                        if (env.CAMPUSFLOW_DB) {
+                            await env.CAMPUSFLOW_DB.prepare('DELETE FROM ai_pending_actions WHERE agent_key_id = ?1').bind(keyId).run().catch(() => {});
+                            await env.CAMPUSFLOW_DB.prepare('DELETE FROM ai_agent_logs WHERE agent_key_id = ?1').bind(keyId).run().catch(() => {});
+                            await env.CAMPUSFLOW_DB.prepare('DELETE FROM ai_agent_keys WHERE id = ?1').bind(keyId).run().catch(() => {});
+                        }
+                        return jsonResponse({ success: true, action: 'deleted', key_id: keyId });
+                    } else {
+                        await fetchSupabaseRestOrThrow(env, `ai_agent_keys?id=eq.${encodeURIComponent(keyId)}`, {
+                            method: 'PATCH',
+                            body: { is_active: false, updated_at: new Date().toISOString() },
+                        });
+
+                        if (env.CAMPUSFLOW_DB) {
+                            await env.CAMPUSFLOW_DB.prepare('UPDATE ai_agent_keys SET is_active = 0 WHERE id = ?1').bind(keyId).run().catch(() => {});
+                        }
+                        return jsonResponse({ success: true, action: 'revoked', key_id: keyId });
+                    }
+                } catch (e: any) {
+                    return jsonResponse({ error: e.message || 'Erreur gestion clé MCP' }, 500);
+                }
+            }
+
             // ── Marketing & IA (DeepSeek V4 Flash / Workers AI en Production) ──
             if (pathname === '/api/marketing/ai-deep-research' && method === 'POST') {
                 return handleAiDeepResearch(request, env);

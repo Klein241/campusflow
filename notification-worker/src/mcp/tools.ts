@@ -258,7 +258,7 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
             if (!targetOrgId) {
                 if (ctx.isSuperadmin) {
                     if (env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY) {
-                        const supOrgs = await fetchSupabaseRest(env, 'organizations?select=id,name,slug,type,city,country,is_active,created_at&order=created_at.asc&limit=1');
+                        const supOrgs = await fetchSupabaseRest(env, 'organizations?select=id,name,slug,type,city,country,logo_url,is_active,created_at&order=created_at.asc&limit=1');
                         if (supOrgs && supOrgs.length > 0) {
                             return { organization: supOrgs[0], note: 'Organisation par défaut renvoyée. Pour cibler une école précise, utilisez : { "org_id": "UUID_DE_L_ECOLE" }' };
                         }
@@ -269,7 +269,7 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
                 throw { code: -32003, message: 'Aucune organisation rattachée à cet agent' };
             }
             if (env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY) {
-                const supOrgs = await fetchSupabaseRest(env, `organizations?id=eq.${encodeURIComponent(targetOrgId)}&select=id,name,slug,type,city,country,phone,email,is_active,created_at`);
+                const supOrgs = await fetchSupabaseRest(env, `organizations?id=eq.${encodeURIComponent(targetOrgId)}&select=id,name,slug,type,city,country,phone,email,logo_url,is_active,created_at`);
                 if (supOrgs && supOrgs.length > 0) {
                     return { organization: supOrgs[0] };
                 }
@@ -281,18 +281,35 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
         // ── LIST CLASSES ──
         case 'list_classes': {
             if (env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY) {
-                let path = `classrooms?select=id,name,cycle,level,capacity,is_active,organization_id,frais_scolarite,tuition_fee,poster_url,description,schedule_config&order=name.asc`;
+                let path = `classrooms?select=id,name,cycle,level,capacity,is_active,organization_id,frais_scolarite,tuition_fee,duree_mois,training_duration,rhythm,poster_url,description,schedule_config,organizations(id,name,slug,logo_url,city,country)&order=name.asc`;
                 if (targetOrgId) path += `&organization_id=eq.${encodeURIComponent(targetOrgId)}`;
                 const supClasses = await fetchSupabaseRest(env, path);
-                if (supClasses) return { classes: supClasses, total: supClasses.length };
+                if (supClasses) {
+                    const normalized = supClasses.map((c: any) => {
+                        const fee = Number(c.tuition_fee ?? c.frais_scolarite ?? 0) || 0;
+                        const orgObj = Array.isArray(c.organizations) ? c.organizations[0] : c.organizations;
+                        return {
+                            ...c,
+                            tuition_fee: fee,
+                            frais_scolarite: fee,
+                            is_free: fee <= 0,
+                            pricing_type: fee > 0 ? 'paid' : 'free',
+                            price_label: fee > 0 ? `${fee.toLocaleString('fr-FR')} FCFA` : 'Gratuit',
+                            duration_label: c.training_duration || (c.duree_mois ? `${c.duree_mois} mois` : c.cycle || null),
+                            organization_name: orgObj?.name || null,
+                            school_slug: orgObj?.slug || null,
+                        };
+                    });
+                    return { classes: normalized, total: normalized.length };
+                }
             }
-            let sql = `SELECT id, name, level, section, capacity, academic_year, organization_id FROM classrooms`;
+            let sql = `SELECT c.id, c.name, c.level, c.section, c.capacity, c.academic_year, c.organization_id, o.name AS organization_name, o.slug AS school_slug FROM classrooms c LEFT JOIN organizations o ON o.id = c.organization_id`;
             const params: any[] = [];
             if (targetOrgId) {
-                sql += ` WHERE organization_id = ?1`;
+                sql += ` WHERE c.organization_id = ?1`;
                 params.push(targetOrgId);
             }
-            sql += ` ORDER BY name ASC LIMIT 100`;
+            sql += ` ORDER BY c.name ASC LIMIT 100`;
             const { results } = await db.prepare(sql).bind(...params).all().catch(() => ({ results: [] }));
             return { classes: results || [], total: (results || []).length };
         }
@@ -461,11 +478,30 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
         // ── LIST SUBJECTS ──
         case 'list_subjects': {
             if (env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY) {
-                let path = `subjects?select=id,name,code,coefficient,classroom_id,teacher_id,organization_id,classrooms(name)&order=name.asc`;
+                let path = `subjects?select=id,name,code,coefficient,classroom_id,teacher_id,organization_id,classrooms(id,name,cycle,tuition_fee,frais_scolarite,duree_mois,training_duration,rhythm,poster_url,description)&order=name.asc`;
                 if (targetOrgId) path += `&organization_id=eq.${encodeURIComponent(targetOrgId)}`;
                 if (args.class_id) path += `&classroom_id=eq.${encodeURIComponent(args.class_id as string)}`;
                 const supSubs = await fetchSupabaseRest(env, path);
-                if (supSubs) return { subjects: supSubs, total: supSubs.length };
+                if (supSubs) {
+                    const enriched = supSubs.map((s: any) => {
+                        const cls = Array.isArray(s.classrooms) ? s.classrooms[0] : s.classrooms;
+                        const fee = Number(cls?.tuition_fee ?? cls?.frais_scolarite ?? 0) || 0;
+                        return {
+                            ...s,
+                            classroom_name: cls?.name || null,
+                            tuition_fee: fee,
+                            frais_scolarite: fee,
+                            is_free: fee <= 0,
+                            pricing_type: fee > 0 ? 'paid' : 'free',
+                            price_label: fee > 0 ? `${fee.toLocaleString('fr-FR')} FCFA` : 'Gratuit',
+                            duree_mois: cls?.duree_mois || null,
+                            training_duration: cls?.training_duration || null,
+                            rhythm: cls?.rhythm || null,
+                            description: cls?.description || null,
+                        };
+                    });
+                    return { subjects: enriched, total: enriched.length };
+                }
             }
             let sql = `SELECT id, name, code, coefficient, classroom_id, organization_id FROM subjects`;
             const conditions: string[] = [];
@@ -572,6 +608,350 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
                 exercises: exercisesMap[l.id] || [],
             }));
             return { lessons, total: lessons.length };
+        }
+
+        // ── GET LESSON (Détail complet + exercices pour tuteur IA / lazy loading) ──
+        case 'get_lesson': {
+            if (!args.lesson_id) throw { code: -32602, message: 'lesson_id requis' };
+            const lessonId = String(args.lesson_id);
+
+            if (env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY) {
+                const supLessons = await fetchSupabaseRest(
+                    env,
+                    `lessons?id=eq.${encodeURIComponent(lessonId)}&select=id,title,content,content_original,language,position,estimated_minutes,status,chapter_id,organization_id,chapters(id,title,subject_id,subjects(id,name,classroom_id,organization_id))`
+                );
+                if (supLessons && supLessons.length > 0) {
+                    const les = supLessons[0];
+                    const chapterObj = Array.isArray(les.chapters) ? les.chapters[0] : les.chapters;
+                    const subjectObj = Array.isArray(chapterObj?.subjects) ? chapterObj.subjects[0] : chapterObj?.subjects;
+                    const lessonOrgId = les.organization_id || subjectObj?.organization_id || null;
+
+                    if (!ctx.isSuperadmin && ctx.orgId && lessonOrgId && lessonOrgId !== ctx.orgId) {
+                        throw { code: -32003, message: 'Accès refusé : cette leçon appartient à un autre établissement' };
+                    }
+
+                    const supExs = await fetchSupabaseRest(
+                        env,
+                        `exercises?lesson_id=eq.${encodeURIComponent(lessonId)}&select=id,lesson_id,chapter_id,title,type,questions,max_score,duration_minutes,created_at&order=created_at.asc`
+                    );
+
+                    const cleanText = extractCleanSpeechText(les.content);
+                    return {
+                        lesson: {
+                            id: les.id,
+                            title: les.title,
+                            content: les.content,
+                            content_text: cleanText,
+                            content_original: les.content_original || null,
+                            language: les.language || 'fr',
+                            position: les.position,
+                            order_index: les.position,
+                            estimated_minutes: les.estimated_minutes || 15,
+                            duration_minutes: les.estimated_minutes || 15,
+                            status: les.status || 'published',
+                            chapter_id: les.chapter_id,
+                            chapter_title: chapterObj?.title || null,
+                            subject_id: subjectObj?.id || null,
+                            subject_name: subjectObj?.name || null,
+                            exercises: supExs || [],
+                            exercises_count: (supExs || []).length,
+                        },
+                    };
+                }
+            }
+
+            const d1Lesson: any = await db
+                .prepare(`SELECT id, title, description, content, position, estimated_minutes, status, chapter_id, organization_id, video_url FROM lessons WHERE id = ?1`)
+                .bind(lessonId)
+                .first()
+                .catch(() => null);
+
+            if (!d1Lesson) {
+                throw { code: -32002, message: `Leçon introuvable (${lessonId})` };
+            }
+            if (!ctx.isSuperadmin && ctx.orgId && d1Lesson.organization_id && d1Lesson.organization_id !== ctx.orgId) {
+                throw { code: -32003, message: 'Accès refusé : cette leçon appartient à un autre établissement' };
+            }
+
+            const { results: d1Exs } = await db
+                .prepare(`SELECT id, lesson_id, chapter_id, title, type, questions, max_score, duration_minutes, created_at FROM exercises WHERE lesson_id = ?1`)
+                .bind(lessonId)
+                .all()
+                .catch(() => ({ results: [] }));
+
+            return {
+                lesson: {
+                    ...d1Lesson,
+                    content_text: extractCleanSpeechText(d1Lesson.content),
+                    order_index: d1Lesson.position,
+                    duration_minutes: d1Lesson.estimated_minutes || 15,
+                    exercises: d1Exs || [],
+                    exercises_count: (d1Exs || []).length,
+                },
+            };
+        }
+
+        // ── SEARCH PUBLISHED LESSONS ──
+        case 'search_published_lessons': {
+            const rawQuery = String(args.query || '').trim();
+            if (!rawQuery) throw { code: -32602, message: 'query requis' };
+            const limit = Math.min(Math.max(1, Number(args.limit) || 10), 30);
+
+            if (env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY) {
+                const qPattern = `*${rawQuery}*`;
+                let path = `lessons?select=id,title,content,position,estimated_minutes,status,chapter_id,organization_id,chapters!inner(id,title,subject_id,subjects!inner(id,name,classroom_id,organization_id))&or=(title.ilike.${encodeURIComponent(qPattern)},content.ilike.${encodeURIComponent(qPattern)})&limit=${limit}`;
+                if (targetOrgId) {
+                    path += `&chapters.subjects.organization_id=eq.${encodeURIComponent(targetOrgId)}`;
+                }
+                if (args.subject_id) {
+                    path += `&chapters.subject_id=eq.${encodeURIComponent(String(args.subject_id))}`;
+                }
+                if (args.class_id) {
+                    path += `&chapters.subjects.classroom_id=eq.${encodeURIComponent(String(args.class_id))}`;
+                }
+                const supMatches = await fetchSupabaseRest(env, path);
+                if (supMatches && Array.isArray(supMatches)) {
+                    const publishedOnly = supMatches.filter((l: any) => !l.status || l.status === 'published');
+                    const finalRows = (publishedOnly.length > 0 ? publishedOnly : supMatches).map((l: any) => {
+                        const ch = Array.isArray(l.chapters) ? l.chapters[0] : l.chapters;
+                        const subj = Array.isArray(ch?.subjects) ? ch.subjects[0] : ch?.subjects;
+                        const cleanText = extractCleanSpeechText(l.content);
+                        return {
+                            id: l.id,
+                            title: l.title,
+                            excerpt: cleanText.slice(0, 400),
+                            estimated_minutes: l.estimated_minutes || 15,
+                            status: l.status || 'published',
+                            chapter_id: l.chapter_id,
+                            chapter_title: ch?.title || null,
+                            subject_id: subj?.id || null,
+                            subject_name: subj?.name || null,
+                            classroom_id: subj?.classroom_id || null,
+                        };
+                    });
+                    return { query: rawQuery, lessons: finalRows, total: finalRows.length };
+                }
+            }
+
+            let d1Sql = `SELECT l.id, l.title, l.content, l.position, l.estimated_minutes, l.status, l.chapter_id, c.title AS chapter_title, c.subject_id, s.name AS subject_name, s.classroom_id
+                         FROM lessons l
+                         LEFT JOIN chapters c ON c.id = l.chapter_id
+                         LEFT JOIN subjects s ON s.id = c.subject_id
+                         WHERE (l.title LIKE ?1 OR l.content LIKE ?1)`;
+            const likeTerm = `%${rawQuery}%`;
+            const d1Binds: any[] = [likeTerm];
+            if (targetOrgId) {
+                d1Binds.push(targetOrgId);
+                d1Sql += ` AND (l.organization_id = ?${d1Binds.length} OR s.organization_id = ?${d1Binds.length})`;
+            }
+            if (args.subject_id) {
+                d1Binds.push(String(args.subject_id));
+                d1Sql += ` AND c.subject_id = ?${d1Binds.length}`;
+            }
+            if (args.class_id) {
+                d1Binds.push(String(args.class_id));
+                d1Sql += ` AND s.classroom_id = ?${d1Binds.length}`;
+            }
+            d1Binds.push(limit);
+            d1Sql += ` LIMIT ?${d1Binds.length}`;
+
+            const { results: d1Rows } = await db.prepare(d1Sql).bind(...d1Binds).all().catch(() => ({ results: [] }));
+            const mapped = (d1Rows || []).map((l: any) => ({
+                id: l.id,
+                title: l.title,
+                excerpt: extractCleanSpeechText(l.content).slice(0, 400),
+                estimated_minutes: l.estimated_minutes || 15,
+                status: l.status || 'published',
+                chapter_id: l.chapter_id,
+                chapter_title: l.chapter_title || null,
+                subject_id: l.subject_id || null,
+                subject_name: l.subject_name || null,
+                classroom_id: l.classroom_id || null,
+            }));
+            return { query: rawQuery, lessons: mapped, total: mapped.length };
+        }
+
+        // ── GET FORMATION CURRICULUM (Cursus complet structuré en 1 appel) ──
+        case 'get_formation_curriculum': {
+            if (!args.subject_id && !args.class_id) {
+                throw { code: -32602, message: 'subject_id ou class_id requis' };
+            }
+            const includeContent = Boolean(args.include_content);
+
+            if (env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY) {
+                let orgInfo: any = null;
+                if (targetOrgId) {
+                    const orgRows = await fetchSupabaseRest(env, `organizations?id=eq.${encodeURIComponent(targetOrgId)}&select=id,name,slug,type,city,country,logo_url`);
+                    if (orgRows && orgRows.length > 0) orgInfo = orgRows[0];
+                }
+
+                let subjectObj: any = null;
+                if (args.subject_id) {
+                    const subRows = await fetchSupabaseRest(
+                        env,
+                        `subjects?id=eq.${encodeURIComponent(String(args.subject_id))}&select=id,name,code,coefficient,classroom_id,organization_id,classrooms(id,name,cycle,tuition_fee,frais_scolarite,duree_mois,training_duration,rhythm,poster_url,description)`
+                    );
+                    if (subRows && subRows.length > 0) subjectObj = subRows[0];
+                } else if (args.class_id) {
+                    const subRows = await fetchSupabaseRest(
+                        env,
+                        `subjects?classroom_id=eq.${encodeURIComponent(String(args.class_id))}&select=id,name,code,coefficient,classroom_id,organization_id,classrooms(id,name,cycle,tuition_fee,frais_scolarite,duree_mois,training_duration,rhythm,poster_url,description)&order=name.asc&limit=1`
+                    );
+                    if (subRows && subRows.length > 0) subjectObj = subRows[0];
+                }
+
+                const resolvedSubjectId = subjectObj?.id || (args.subject_id ? String(args.subject_id) : null);
+                const subOrgId = subjectObj?.organization_id || targetOrgId;
+                if (!ctx.isSuperadmin && ctx.orgId && subOrgId && subOrgId !== ctx.orgId) {
+                    throw { code: -32003, message: 'Accès refusé : cette formation appartient à un autre établissement' };
+                }
+
+                if (!orgInfo && subOrgId) {
+                    const orgRows = await fetchSupabaseRest(env, `organizations?id=eq.${encodeURIComponent(subOrgId)}&select=id,name,slug,type,city,country,logo_url`);
+                    if (orgRows && orgRows.length > 0) orgInfo = orgRows[0];
+                }
+
+                const cls = Array.isArray(subjectObj?.classrooms) ? subjectObj.classrooms[0] : subjectObj?.classrooms;
+                const fee = Number(cls?.tuition_fee ?? cls?.frais_scolarite ?? 0) || 0;
+
+                const rawChapters = resolvedSubjectId
+                    ? (await fetchSupabaseRest(
+                          env,
+                          `chapters?subject_id=eq.${encodeURIComponent(resolvedSubjectId)}&select=id,title,description,position,status,period_name,unlock_date,lock_date,is_drip_locked&order=position.asc`
+                      )) || []
+                    : [];
+
+                const chapterIds = rawChapters.map((c: any) => c.id).filter(Boolean);
+                let allLessons: any[] = [];
+                if (chapterIds.length > 0) {
+                    const lessonSelect = includeContent
+                        ? 'id,title,content,position,estimated_minutes,status,chapter_id,language'
+                        : 'id,title,position,estimated_minutes,status,chapter_id,language';
+                    allLessons =
+                        (await fetchSupabaseRest(
+                            env,
+                            `lessons?chapter_id=in.(${chapterIds.map((id: string) => encodeURIComponent(id)).join(',')})&select=${lessonSelect}&order=position.asc`
+                        )) || [];
+                }
+
+                const lessonIds = allLessons.map((l: any) => l.id).filter(Boolean);
+                const exercisesMap: Record<string, any[]> = {};
+                if (lessonIds.length > 0) {
+                    const exRows =
+                        (await fetchSupabaseRest(
+                            env,
+                            `exercises?lesson_id=in.(${lessonIds.map((id: string) => encodeURIComponent(id)).join(',')})&select=id,lesson_id,chapter_id,title,type,questions,max_score,duration_minutes`
+                        )) || [];
+                    for (const ex of exRows) {
+                        if (!exercisesMap[ex.lesson_id]) exercisesMap[ex.lesson_id] = [];
+                        exercisesMap[ex.lesson_id].push(ex);
+                    }
+                }
+
+                const lessonsByChapter: Record<string, any[]> = {};
+                let totalMinutes = 0;
+                let totalExercises = 0;
+                for (const l of allLessons) {
+                    const exs = exercisesMap[l.id] || [];
+                    const mins = Number(l.estimated_minutes) || 15;
+                    totalMinutes += mins;
+                    totalExercises += exs.length;
+                    if (!lessonsByChapter[l.chapter_id]) lessonsByChapter[l.chapter_id] = [];
+                    lessonsByChapter[l.chapter_id].push({
+                        id: l.id,
+                        title: l.title,
+                        position: l.position,
+                        order_index: l.position,
+                        estimated_minutes: mins,
+                        duration_minutes: mins,
+                        language: l.language || 'fr',
+                        status: l.status || 'published',
+                        ...(includeContent ? { content: l.content || '' } : {}),
+                        exercises_count: exs.length,
+                        exercises: exs,
+                    });
+                }
+
+                const chapters = rawChapters.map((ch: any) => ({
+                    ...ch,
+                    order_index: ch.position,
+                    lessons: lessonsByChapter[ch.id] || [],
+                }));
+
+                return {
+                    organization: orgInfo,
+                    subject: subjectObj,
+                    classroom: cls || null,
+                    pricing: {
+                        tuition_fee: fee,
+                        is_free: fee <= 0,
+                        pricing_type: fee > 0 ? 'paid' : 'free',
+                        price_label: fee > 0 ? `${fee.toLocaleString('fr-FR')} FCFA` : 'Gratuit',
+                    },
+                    duration_label: cls?.training_duration || (cls?.duree_mois ? `${cls.duree_mois} mois` : null),
+                    rhythm: cls?.rhythm || null,
+                    stats: {
+                        chapters_count: chapters.length,
+                        lessons_count: allLessons.length,
+                        exercises_count: totalExercises,
+                        total_duration_minutes: totalMinutes,
+                    },
+                    chapters,
+                };
+            }
+
+            // Fallback D1
+            const subjectId = String(args.subject_id || '');
+            const d1Sub: any = subjectId
+                ? await db.prepare(`SELECT id, name, code, classroom_id, organization_id FROM subjects WHERE id = ?1`).bind(subjectId).first().catch(() => null)
+                : await db.prepare(`SELECT id, name, code, classroom_id, organization_id FROM subjects WHERE classroom_id = ?1 LIMIT 1`).bind(String(args.class_id)).first().catch(() => null);
+            const resolvedId = d1Sub?.id || subjectId;
+            const { results: d1Chaps } = resolvedId
+                ? await db.prepare(`SELECT id, title, description, position, status, subject_id FROM chapters WHERE subject_id = ?1 ORDER BY position ASC`).bind(resolvedId).all().catch(() => ({ results: [] }))
+                : { results: [] };
+
+            const chapters: any[] = [];
+            let totalMinutes = 0;
+            let totalLessons = 0;
+            let totalExercises = 0;
+            for (const ch of d1Chaps || []) {
+                const { results: d1Les } = await db
+                    .prepare(`SELECT id, title, ${includeContent ? 'content,' : ''} position, estimated_minutes, status, chapter_id FROM lessons WHERE chapter_id = ?1 ORDER BY position ASC`)
+                    .bind(ch.id)
+                    .all()
+                    .catch(() => ({ results: [] }));
+                const lessonsWithEx = [];
+                for (const l of d1Les || []) {
+                    const { results: d1Exs } = await db
+                        .prepare(`SELECT id, lesson_id, title, type, questions, max_score, duration_minutes FROM exercises WHERE lesson_id = ?1`)
+                        .bind(l.id)
+                        .all()
+                        .catch(() => ({ results: [] }));
+                    const mins = Number(l.estimated_minutes) || 15;
+                    totalMinutes += mins;
+                    totalLessons += 1;
+                    totalExercises += (d1Exs || []).length;
+                    lessonsWithEx.push({
+                        ...l,
+                        duration_minutes: mins,
+                        exercises_count: (d1Exs || []).length,
+                        exercises: d1Exs || [],
+                    });
+                }
+                chapters.push({ ...ch, order_index: ch.position, lessons: lessonsWithEx });
+            }
+
+            return {
+                subject: d1Sub,
+                pricing: { tuition_fee: 0, is_free: true, pricing_type: 'free', price_label: 'Gratuit' },
+                stats: {
+                    chapters_count: chapters.length,
+                    lessons_count: totalLessons,
+                    exercises_count: totalExercises,
+                    total_duration_minutes: totalMinutes,
+                },
+                chapters,
+            };
         }
 
         // ── LIST EXERCISES ──
