@@ -34,6 +34,37 @@ async function broadcastUpdatePush(
     }
 }
 
+function resolveClassroomFee(cls: any): number {
+    if (!cls) return 0;
+    const parseNum = (v: any): number => {
+        if (typeof v === 'number') return Number.isFinite(v) && v > 0 ? v : 0;
+        if (typeof v === 'string') {
+            const cleaned = parseInt(v.replace(/[^\d]/g, ''), 10);
+            return Number.isFinite(cleaned) && cleaned > 0 ? cleaned : 0;
+        }
+        return 0;
+    };
+    const candidates = [
+        cls.tuition_fee,
+        cls.frais_scolarite,
+        Array.isArray(cls.filieres) ? cls.filieres[0]?.frais_scolarite : cls.filieres?.frais_scolarite,
+        cls.registration_fee,
+        cls.frais_inscription,
+    ];
+    for (const c of candidates) {
+        const val = parseNum(c);
+        if (val > 0) return val;
+    }
+    if (cls.cycle) {
+        const m = String(cls.cycle).match(/(\d[\d\s]*)\s*(FCFA|XAF|F\s*CFA|EUR|USD|\$|€)/i);
+        if (m) {
+            const val = parseInt(m[1].replace(/\s/g, ''), 10);
+            if (Number.isFinite(val) && val > 0) return val;
+        }
+    }
+    return 0;
+}
+
 // ── Helper Supabase REST direct ────────────────────────────────────
 async function fetchSupabaseRest(env: Env, path: string, options: { method?: string; body?: any; headers?: Record<string, string>; timeoutMs?: number } = {}): Promise<any> {
     if (!env.SUPABASE_URL || !env.SUPABASE_SERVICE_KEY) return null;
@@ -281,13 +312,15 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
         // ── LIST CLASSES ──
         case 'list_classes': {
             if (env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY) {
-                let path = `classrooms?select=id,name,cycle,level,capacity,is_active,organization_id,frais_scolarite,tuition_fee,duree_mois,training_duration,rhythm,poster_url,description,schedule_config,organizations(id,name,slug,logo_url,city,country)&order=name.asc`;
+                let path = `classrooms?select=id,name,cycle,level,capacity,is_active,organization_id,frais_scolarite,tuition_fee,registration_fee,frais_inscription,filiere_id,filieres(id,nom,frais_scolarite,duree_mois),duree_mois,training_duration,rhythm,poster_url,description,schedule_config,organizations(id,name,slug,logo_url,city,country)&order=name.asc`;
                 if (targetOrgId) path += `&organization_id=eq.${encodeURIComponent(targetOrgId)}`;
                 const supClasses = await fetchSupabaseRest(env, path);
                 if (supClasses) {
                     const normalized = supClasses.map((c: any) => {
-                        const fee = Number(c.tuition_fee ?? c.frais_scolarite ?? 0) || 0;
+                        const fee = resolveClassroomFee(c);
                         const orgObj = Array.isArray(c.organizations) ? c.organizations[0] : c.organizations;
+                        const filObj = Array.isArray(c.filieres) ? c.filieres[0] : c.filieres;
+                        const durMonths = c.duree_mois || filObj?.duree_mois || null;
                         return {
                             ...c,
                             tuition_fee: fee,
@@ -295,7 +328,7 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
                             is_free: fee <= 0,
                             pricing_type: fee > 0 ? 'paid' : 'free',
                             price_label: fee > 0 ? `${fee.toLocaleString('fr-FR')} FCFA` : 'Gratuit',
-                            duration_label: c.training_duration || (c.duree_mois ? `${c.duree_mois} mois` : c.cycle || null),
+                            duration_label: c.training_duration || (durMonths ? `${durMonths} mois` : c.cycle || null),
                             organization_name: orgObj?.name || null,
                             school_slug: orgObj?.slug || null,
                         };
@@ -478,23 +511,25 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
         // ── LIST SUBJECTS ──
         case 'list_subjects': {
             if (env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY) {
-                let path = `subjects?select=id,name,code,coefficient,classroom_id,teacher_id,organization_id,classrooms(id,name,cycle,tuition_fee,frais_scolarite,duree_mois,training_duration,rhythm,poster_url,description)&order=name.asc`;
+                let path = `subjects?select=id,name,code,coefficient,classroom_id,teacher_id,organization_id,classrooms(id,name,cycle,tuition_fee,frais_scolarite,registration_fee,frais_inscription,filiere_id,filieres(id,nom,frais_scolarite,duree_mois),duree_mois,training_duration,rhythm,poster_url,description)&order=created_at.asc,name.asc`;
                 if (targetOrgId) path += `&organization_id=eq.${encodeURIComponent(targetOrgId)}`;
                 if (args.class_id) path += `&classroom_id=eq.${encodeURIComponent(args.class_id as string)}`;
                 const supSubs = await fetchSupabaseRest(env, path);
                 if (supSubs) {
-                    const enriched = supSubs.map((s: any) => {
+                    const enriched = supSubs.map((s: any, idx: number) => {
                         const cls = Array.isArray(s.classrooms) ? s.classrooms[0] : s.classrooms;
-                        const fee = Number(cls?.tuition_fee ?? cls?.frais_scolarite ?? 0) || 0;
+                        const filObj = Array.isArray(cls?.filieres) ? cls.filieres[0] : cls?.filieres;
+                        const fee = resolveClassroomFee(cls);
                         return {
                             ...s,
+                            order_index: idx + 1,
                             classroom_name: cls?.name || null,
                             tuition_fee: fee,
                             frais_scolarite: fee,
                             is_free: fee <= 0,
                             pricing_type: fee > 0 ? 'paid' : 'free',
                             price_label: fee > 0 ? `${fee.toLocaleString('fr-FR')} FCFA` : 'Gratuit',
-                            duree_mois: cls?.duree_mois || null,
+                            duree_mois: cls?.duree_mois || filObj?.duree_mois || null,
                             training_duration: cls?.training_duration || null,
                             rhythm: cls?.rhythm || null,
                             description: cls?.description || null,
@@ -618,12 +653,14 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
             if (env.SUPABASE_URL && env.SUPABASE_SERVICE_KEY) {
                 const supLessons = await fetchSupabaseRest(
                     env,
-                    `lessons?id=eq.${encodeURIComponent(lessonId)}&select=id,title,content,content_original,language,position,estimated_minutes,status,chapter_id,organization_id,chapters(id,title,subject_id,subjects(id,name,classroom_id,organization_id))`
+                    `lessons?id=eq.${encodeURIComponent(lessonId)}&select=id,title,content,content_original,language,position,estimated_minutes,status,chapter_id,organization_id,chapters(id,title,subject_id,subjects(id,name,classroom_id,organization_id,classrooms(id,name,cycle,tuition_fee,frais_scolarite,registration_fee,frais_inscription,filiere_id,filieres(id,nom,frais_scolarite))))`
                 );
                 if (supLessons && supLessons.length > 0) {
                     const les = supLessons[0];
                     const chapterObj = Array.isArray(les.chapters) ? les.chapters[0] : les.chapters;
                     const subjectObj = Array.isArray(chapterObj?.subjects) ? chapterObj.subjects[0] : chapterObj?.subjects;
+                    const clsObj = Array.isArray(subjectObj?.classrooms) ? subjectObj.classrooms[0] : subjectObj?.classrooms;
+                    const fee = resolveClassroomFee(clsObj);
                     const lessonOrgId = les.organization_id || subjectObj?.organization_id || null;
 
                     if (!ctx.isSuperadmin && ctx.orgId && lessonOrgId && lessonOrgId !== ctx.orgId) {
@@ -653,6 +690,11 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
                             chapter_title: chapterObj?.title || null,
                             subject_id: subjectObj?.id || null,
                             subject_name: subjectObj?.name || null,
+                            classroom_id: subjectObj?.classroom_id || null,
+                            tuition_fee: fee,
+                            is_free: fee <= 0,
+                            pricing_type: fee > 0 ? 'paid' : 'free',
+                            price_label: fee > 0 ? `${fee.toLocaleString('fr-FR')} FCFA` : 'Gratuit',
                             exercises: supExs || [],
                             exercises_count: (supExs || []).length,
                         },
@@ -789,13 +831,13 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
                 if (args.subject_id) {
                     const subRows = await fetchSupabaseRest(
                         env,
-                        `subjects?id=eq.${encodeURIComponent(String(args.subject_id))}&select=id,name,code,coefficient,classroom_id,organization_id,classrooms(id,name,cycle,tuition_fee,frais_scolarite,duree_mois,training_duration,rhythm,poster_url,description)`
+                        `subjects?id=eq.${encodeURIComponent(String(args.subject_id))}&select=id,name,code,coefficient,classroom_id,organization_id,classrooms(id,name,cycle,tuition_fee,frais_scolarite,registration_fee,frais_inscription,filiere_id,filieres(id,nom,frais_scolarite,duree_mois),duree_mois,training_duration,rhythm,poster_url,description)`
                     );
                     if (subRows && subRows.length > 0) subjectObj = subRows[0];
                 } else if (args.class_id) {
                     const subRows = await fetchSupabaseRest(
                         env,
-                        `subjects?classroom_id=eq.${encodeURIComponent(String(args.class_id))}&select=id,name,code,coefficient,classroom_id,organization_id,classrooms(id,name,cycle,tuition_fee,frais_scolarite,duree_mois,training_duration,rhythm,poster_url,description)&order=name.asc&limit=1`
+                        `subjects?classroom_id=eq.${encodeURIComponent(String(args.class_id))}&select=id,name,code,coefficient,classroom_id,organization_id,classrooms(id,name,cycle,tuition_fee,frais_scolarite,registration_fee,frais_inscription,filiere_id,filieres(id,nom,frais_scolarite,duree_mois),duree_mois,training_duration,rhythm,poster_url,description)&order=name.asc&limit=1`
                     );
                     if (subRows && subRows.length > 0) subjectObj = subRows[0];
                 }
@@ -812,7 +854,7 @@ async function executeMcpToolD1(toolName: string, args: Record<string, any>, ctx
                 }
 
                 const cls = Array.isArray(subjectObj?.classrooms) ? subjectObj.classrooms[0] : subjectObj?.classrooms;
-                const fee = Number(cls?.tuition_fee ?? cls?.frais_scolarite ?? 0) || 0;
+                const fee = resolveClassroomFee(cls);
 
                 const rawChapters = resolvedSubjectId
                     ? (await fetchSupabaseRest(
