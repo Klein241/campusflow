@@ -12,24 +12,38 @@ export async function updateSkyPoints(
     userRole: 'student' | 'teacher' | 'admin' | 'owner' | 'prof' = 'student',
     orgId?: string
 ) {
-    // 1. Update BOTH profile tables to guarantee consistency regardless of role mismatch
-    try {
-        await supabase.from('teacher_profiles').update({ sky_points: newBalance }).eq('id', userId);
-    } catch {}
-    try {
-        await supabase.from('student_profiles').update({ sky_points: newBalance }).eq('id', userId);
-    } catch {}
+    // 0. If admin/owner action on an organization, update organizations.sky_points + local cache
+    if (orgId && (userRole === 'admin' || userRole === 'owner')) {
+        try {
+            await supabase.from('organizations').update({ sky_points: newBalance }).eq('id', orgId);
+        } catch {}
+        if (typeof window !== 'undefined') {
+            try {
+                localStorage.setItem(`campusflow_admin_points_${orgId}`, String(newBalance));
+            } catch {}
+        }
+    }
 
-    // 2. Upsert into sky_points table (for RPCs/daily claims)
-    try {
-        await supabase.from('sky_points').upsert({
-            user_id: userId,
-            balance: newBalance,
-            organization_id: orgId || null,
-            updated_at: new Date().toISOString()
-        }, { onConflict: 'user_id' });
-    } catch (e) {
-        console.warn('sky_points upsert skipped:', e);
+    // 1. Update BOTH profile tables to guarantee consistency regardless of role mismatch
+    if (userId) {
+        try {
+            await supabase.from('teacher_profiles').update({ sky_points: newBalance }).eq('id', userId);
+        } catch {}
+        try {
+            await supabase.from('student_profiles').update({ sky_points: newBalance }).eq('id', userId);
+        } catch {}
+
+        // 2. Upsert into sky_points table (for RPCs/daily claims)
+        try {
+            await supabase.from('sky_points').upsert({
+                user_id: userId,
+                balance: newBalance,
+                organization_id: orgId || null,
+                updated_at: new Date().toISOString()
+            }, { onConflict: 'user_id' });
+        } catch (e) {
+            console.warn('sky_points upsert skipped:', e);
+        }
     }
 
     // 3. Sync session cache
@@ -46,29 +60,50 @@ export async function updateSkyPoints(
 }
 
 /**
- * Fetches the unified current balance from teacher_profiles, student_profiles, or sky_points table.
+ * Fetches the unified current balance from organizations (for admin/org), teacher_profiles, student_profiles, or sky_points table.
  */
 export async function fetchSkyPoints(
     userId: string,
-    userRole?: string
+    userRole?: string,
+    orgId?: string
 ): Promise<number> {
     try {
-        // Try teacher_profiles first
-        const { data: teacher } = await supabase.from('teacher_profiles').select('sky_points').eq('id', userId).maybeSingle();
-        if (teacher?.sky_points !== undefined && teacher?.sky_points !== null) {
-            return teacher.sky_points;
+        // Priority for organization/admin console balance (stored on organizations.sky_points)
+        if (orgId && (!userRole || userRole === 'admin' || userRole === 'owner')) {
+            const { data: orgData } = await supabase
+                .from('organizations')
+                .select('sky_points')
+                .eq('id', orgId)
+                .maybeSingle();
+            if (typeof orgData?.sky_points === 'number' && !Number.isNaN(orgData.sky_points)) {
+                return orgData.sky_points;
+            }
+            if (typeof window !== 'undefined') {
+                const cached = localStorage.getItem(`campusflow_admin_points_${orgId}`);
+                if (cached !== null && !Number.isNaN(Number(cached))) {
+                    return Number(cached);
+                }
+            }
         }
 
-        // Try student_profiles next
-        const { data: student } = await supabase.from('student_profiles').select('sky_points').eq('id', userId).maybeSingle();
-        if (student?.sky_points !== undefined && student?.sky_points !== null) {
-            return student.sky_points;
-        }
+        if (userId) {
+            // Try teacher_profiles first
+            const { data: teacher } = await supabase.from('teacher_profiles').select('sky_points').eq('id', userId).maybeSingle();
+            if (teacher?.sky_points !== undefined && teacher?.sky_points !== null) {
+                return teacher.sky_points;
+            }
 
-        // Try sky_points table
-        const { data: sp } = await supabase.from('sky_points').select('balance').eq('user_id', userId).maybeSingle();
-        if (sp?.balance !== undefined && sp?.balance !== null) {
-            return sp.balance;
+            // Try student_profiles next
+            const { data: student } = await supabase.from('student_profiles').select('sky_points').eq('id', userId).maybeSingle();
+            if (student?.sky_points !== undefined && student?.sky_points !== null) {
+                return student.sky_points;
+            }
+
+            // Try sky_points table
+            const { data: sp } = await supabase.from('sky_points').select('balance').eq('user_id', userId).maybeSingle();
+            if (sp?.balance !== undefined && sp?.balance !== null) {
+                return sp.balance;
+            }
         }
     } catch (e) {
         console.error('Error fetching sky points:', e);
@@ -90,7 +125,7 @@ export async function deductSkyPoints(
     userRole: 'student' | 'teacher' | 'admin' = 'student',
     orgId?: string
 ): Promise<number | null> {
-    const currentBalance = await fetchSkyPoints(userId, userRole);
+    const currentBalance = await fetchSkyPoints(userId, userRole, orgId);
     if (currentBalance < amount) return null;
 
     const newBalance = currentBalance - amount;

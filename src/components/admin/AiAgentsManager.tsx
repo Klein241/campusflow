@@ -235,9 +235,9 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
                 uid = authData.user?.id || '';
             }
             setCurrentUserId(uid);
-            if (uid) {
+            if (uid || orgId) {
                 try {
-                    const pts = await fetchSkyPoints(uid, 'admin');
+                    const pts = await fetchSkyPoints(uid, 'admin', orgId);
                     setAdminPoints(pts);
                 } catch {}
             }
@@ -289,6 +289,19 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
 
     useEffect(() => { loadData(); }, [loadData]);
 
+    useEffect(() => {
+        const onPointsUpdated = (e: Event) => {
+            const bal = (e as CustomEvent<{ newBalance?: number }>)?.detail?.newBalance;
+            if (typeof bal === 'number' && !Number.isNaN(bal)) {
+                setAdminPoints(bal);
+            }
+        };
+        if (typeof window !== 'undefined') {
+            window.addEventListener('sky_points_updated', onPointsUpdated);
+            return () => window.removeEventListener('sky_points_updated', onPointsUpdated);
+        }
+    }, []);
+
     // Reset create form
     const resetCreateForm = () => {
         setNewKeyName('');
@@ -315,23 +328,23 @@ export function AiAgentsManager({ orgId, orgSlug }: { orgId: string; orgSlug: st
                 const { data: authData } = await supabase.auth.getUser();
                 uid = authData.user?.id;
             }
-            if (!uid) {
+            if (!uid && !orgId) {
                 toast.error('Session administrateur introuvable. Veuillez vous reconnecter.');
                 return;
             }
-            const currentBalance = await fetchSkyPoints(uid, 'admin');
+            const currentBalance = await fetchSkyPoints(uid || '', 'admin', orgId);
             if (currentBalance < EXTRA_MCP_KEY_COST) {
                 toast.error(`Quota gratuit atteint (${FREE_MCP_KEYS_LIMIT} clés max). Une clé supplémentaire coûte ${EXTRA_MCP_KEY_COST} Shy Points. Votre solde actuel est de ${currentBalance} points.`);
                 return;
             }
 
             const confirmed = confirm(
-                `Vous avez déjà ${agentKeys.length} clé(s) API MCP.\n\nLa génération d'une clé supplémentaire coûte ${EXTRA_MCP_KEY_COST} Shy Points.\nVotre solde disponible : ${currentBalance} points.\n\nConfirmez-vous la dépense de ${EXTRA_MCP_KEY_COST} Shy Points ?`
+                `Vous avez déjà ${activeKeysCount} clé(s) API MCP active(s).\n\nLa génération d'une clé supplémentaire coûte ${EXTRA_MCP_KEY_COST} Shy Points.\nVotre solde disponible : ${currentBalance} points.\n\nConfirmez-vous la dépense de ${EXTRA_MCP_KEY_COST} Shy Points ?`
             );
             if (!confirmed) return;
 
             const newBal = await deductSkyPoints(
-                uid,
+                uid || orgId,
                 EXTRA_MCP_KEY_COST,
                 'mcp_extra_key',
                 `Création clé API MCP supplémentaire (${newKeyName.trim()})`,
