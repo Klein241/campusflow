@@ -64,6 +64,8 @@ export function StudentCursus({ orgId, userId, userName, classroomId, filiereId,
     const [submissions, setSubmissions] = useState<any[]>([]);
     const [progress,    setProgress]    = useState<any[]>([]);
     const [loading,     setLoading]     = useState(true);
+    const [loadingChapterContent, setLoadingChapterContent] = useState(false);
+    const [loadingLessonId, setLoadingLessonId] = useState<string | null>(null);
 
     // ── Multi-classes & Filières ──
     const [studentClasses,  setStudentClasses]  = useState<any[]>([]);
@@ -210,19 +212,44 @@ export function StudentCursus({ orgId, userId, userName, classroomId, filiereId,
 
             const subjectIds = subs.map((s: any) => s.id);
 
-            const { data: chaps } = await supabase.from('chapters')
-                .select('*').in('subject_id', subjectIds)
+            // Charger uniquement les métadonnées (sans content/resources/content_original)
+            // pour éviter les timeouts Supabase sur les gros cours + retry automatique en cas de latence
+            const CHAPTER_META_COLS = 'id, subject_id, organization_id, teacher_id, title, description, position, status, coefficient, created_at, updated_at, video_url, unlock_date, lock_date, period_name, is_drip_locked, language';
+            const LESSON_META_COLS  = 'id, chapter_id, organization_id, title, description, position, status, created_at, estimated_minutes, video_url, unlock_date, lock_date, period_name, is_drip_locked, language';
+
+            let chapsRes = await supabase.from('chapters')
+                .select(CHAPTER_META_COLS).in('subject_id', subjectIds)
                 .in('status', ['published', 'completed']).order('position');
-            const allChaps = chaps || [];
+            if (chapsRes.error) {
+                console.warn('[StudentCursus] chapters fetch failed, retrying...', chapsRes.error);
+                chapsRes = await supabase.from('chapters')
+                    .select(CHAPTER_META_COLS).in('subject_id', subjectIds)
+                    .in('status', ['published', 'completed']).order('position');
+            }
+            if (chapsRes.error) {
+                console.error('[StudentCursus] chapters error:', chapsRes.error);
+                toast.error('Impossible de charger les chapitres (connexion lente). Réessayez.');
+            }
+            const allChaps = chapsRes.data || [];
             setChapters(allChaps);
 
             const chapterIds = allChaps.map((c: any) => c.id);
 
             if (chapterIds.length > 0) {
-                const { data: lsns } = await supabase.from('lessons')
-                    .select('*').in('chapter_id', chapterIds)
+                let lsnsRes = await supabase.from('lessons')
+                    .select(LESSON_META_COLS).in('chapter_id', chapterIds)
                     .in('status', ['published', 'completed']).order('position');
-                setLessons(lsns || []);
+                if (lsnsRes.error) {
+                    console.warn('[StudentCursus] lessons fetch failed, retrying...', lsnsRes.error);
+                    lsnsRes = await supabase.from('lessons')
+                        .select(LESSON_META_COLS).in('chapter_id', chapterIds)
+                        .in('status', ['published', 'completed']).order('position');
+                }
+                if (lsnsRes.error) {
+                    console.error('[StudentCursus] lessons error:', lsnsRes.error);
+                    toast.error('Impossible de charger les leçons (connexion lente). Réessayez.');
+                }
+                setLessons(lsnsRes.data || []);
             } else {
                 setLessons([]);
             }
@@ -255,6 +282,59 @@ export function StudentCursus({ orgId, userId, userName, classroomId, filiereId,
     };
 
     useEffect(() => { loadData(); }, [orgId, userId, classroomId, selectedClassId]);
+
+    // ── Chargement à la demande du contenu complet d'un chapitre ──
+    useEffect(() => {
+        if (!selectedChId) return;
+        const existing = chapters.find(c => c.id === selectedChId);
+        if (!existing || existing.content !== undefined) return;
+        let cancelled = false;
+        setLoadingChapterContent(true);
+        supabase.from('chapters')
+            .select('id, content, resources')
+            .eq('id', selectedChId)
+            .maybeSingle()
+            .then(({ data, error }) => {
+                if (cancelled) return;
+                if (error) {
+                    console.error('[StudentCursus] chapter content error:', error);
+                    toast.error('Erreur lors du chargement du contenu du chapitre');
+                } else if (data) {
+                    setChapters(prev => prev.map(c => c.id === selectedChId
+                        ? { ...c, content: data.content ?? '', resources: data.resources }
+                        : c));
+                }
+                setLoadingChapterContent(false);
+            });
+        return () => { cancelled = true; };
+    }, [selectedChId]);
+
+    // ── Chargement à la demande du contenu complet d'une leçon ──
+    const ensureLessonContent = async (lesson: any): Promise<any> => {
+        if (!lesson || lesson.content !== undefined) return lesson;
+        setLoadingLessonId(lesson.id);
+        try {
+            const { data, error } = await supabase.from('lessons')
+                .select('id, content, resources, content_original')
+                .eq('id', lesson.id)
+                .maybeSingle();
+            if (error) {
+                console.error('[StudentCursus] lesson content error:', error);
+                toast.error('Erreur lors du chargement du contenu de la leçon');
+                return lesson;
+            }
+            const merged = {
+                ...lesson,
+                content: data?.content ?? '',
+                resources: data?.resources,
+                content_original: data?.content_original,
+            };
+            setLessons(prev => prev.map(l => l.id === lesson.id ? merged : l));
+            return merged;
+        } finally {
+            setLoadingLessonId(null);
+        }
+    };
 
     // ── Load lesson IDs that have notes ───────────────────────────────────────
     useEffect(() => {
@@ -864,7 +944,10 @@ export function StudentCursus({ orgId, userId, userName, classroomId, filiereId,
                                                 <motion.button
                                                     key={l.id}
                                                     whileTap={{ scale: 0.97 }}
-                                                    onClick={() => setBlocNotesLesson({ ...l, chapter_title: ch?.title, subject_title: sub?.name })}
+                                                    onClick={async () => {
+                                                        const full = await ensureLessonContent(l);
+                                                        setBlocNotesLesson({ ...full, chapter_title: ch?.title, subject_title: sub?.name });
+                                                    }}
                                                     className="flex items-center gap-1.5 px-3 py-2 rounded-xl bg-indigo-500/10 border border-indigo-500/20 hover:bg-indigo-500/20 transition-all group"
                                                 >
                                                     <StickyNote className="w-3 h-3 text-indigo-400 group-hover:scale-110 transition-transform" />
@@ -1167,7 +1250,13 @@ export function StudentCursus({ orgId, userId, userName, classroomId, filiereId,
                     <motion.div key="content" initial={{ opacity: 0, x: 30 }} animate={{ opacity: 1, x: 0 }} className="p-3 space-y-3">
 
                         {/* ── Contenu du chapitre (si le prof a ajouté du texte/média directement) ── */}
-                        {selectedCh?.content && (
+                        {loadingChapterContent && (
+                            <div className="flex items-center justify-center gap-2 py-4 rounded-2xl border border-white/[0.08] bg-white/[0.03] text-xs text-slate-400">
+                                <div className="w-4 h-4 border-2 border-indigo-400 border-t-transparent rounded-full animate-spin" />
+                                <span>Chargement du contenu du chapitre...</span>
+                            </div>
+                        )}
+                        {!loadingChapterContent && selectedCh?.content && (
                             <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] overflow-hidden">
                                 <div className="flex items-center justify-between px-4 py-3 border-b border-white/[0.06] bg-white/[0.02]">
                                     <div className="flex items-center gap-2">
@@ -1384,25 +1473,28 @@ export function StudentCursus({ orgId, userId, userName, classroomId, filiereId,
                                                     <>
                                                         {/* Actions Secondaires : Traduire & Notes */}
                                                         <div className="flex items-center gap-1.5 flex-wrap">
-                                                            {lesson.content && (
+                                                            {lesson.content !== '' && lesson.content !== null && (
                                                                 <button
-                                                                    onClick={() => {
+                                                                    disabled={loadingLessonId === lesson.id}
+                                                                    onClick={async () => {
+                                                                        const full = await ensureLessonContent(lesson);
+                                                                        if (!full.content) { toast.info('Cette leçon ne contient pas encore de texte à traduire'); return; }
                                                                         let rawText = '';
                                                                         try {
-                                                                            const blocks = JSON.parse(lesson.content || '[]');
+                                                                            const blocks = JSON.parse(full.content || '[]');
                                                                             if (Array.isArray(blocks)) {
                                                                                 rawText = blocks.map((b: any) => b.value || '').join('\n\n');
                                                                             } else {
-                                                                                rawText = lesson.content || '';
+                                                                                rawText = full.content || '';
                                                                             }
                                                                         } catch {
-                                                                            rawText = lesson.content || '';
+                                                                            rawText = full.content || '';
                                                                         }
                                                                         setTranslationDialog({
                                                                             isOpen: true,
-                                                                            itemId: lesson.id,
+                                                                            itemId: full.id,
                                                                             type: 'lesson',
-                                                                            title: lesson.title,
+                                                                            title: full.title,
                                                                             rawText,
                                                                             chapterTitle: selectedCh?.title,
                                                                             subjectTitle: selectedSub?.name
@@ -1410,7 +1502,7 @@ export function StudentCursus({ orgId, userId, userName, classroomId, filiereId,
                                                                     }}
                                                                     title="Traduire cette leçon avec IziTeach IA"
                                                                     className={cn(
-                                                                        "flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all shadow-sm",
+                                                                        "flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-xs font-semibold border transition-all shadow-sm disabled:opacity-50",
                                                                         isTranslated
                                                                             ? "bg-emerald-500/20 border-emerald-500/40 text-emerald-200 hover:bg-emerald-500/30"
                                                                             : "bg-emerald-500/10 border-emerald-500/25 text-emerald-300 hover:bg-emerald-500/20"
@@ -1422,9 +1514,13 @@ export function StudentCursus({ orgId, userId, userName, classroomId, filiereId,
                                                             )}
 
                                                             <button
-                                                                onClick={() => setBlocNotesLesson({ ...lesson, chapter_title: selectedCh?.title, subject_title: selectedSub?.name })}
+                                                                disabled={loadingLessonId === lesson.id}
+                                                                onClick={async () => {
+                                                                    const full = await ensureLessonContent(lesson);
+                                                                    setBlocNotesLesson({ ...full, chapter_title: selectedCh?.title, subject_title: selectedSub?.name });
+                                                                }}
                                                                 title="Prendre des notes sur cette leçon"
-                                                                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 hover:bg-indigo-500/20 text-xs font-semibold transition-all"
+                                                                className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-indigo-500/10 border border-indigo-500/20 text-indigo-300 hover:bg-indigo-500/20 text-xs font-semibold transition-all disabled:opacity-50"
                                                             >
                                                                 <StickyNote className="w-3.5 h-3.5" />
                                                                 <span>Notes</span>
@@ -1452,17 +1548,20 @@ export function StudentCursus({ orgId, userId, userName, classroomId, filiereId,
                                                                 </button>
                                                             )}
 
-                                                            {lesson.content && (
+                                                            {lesson.content !== '' && lesson.content !== null && (
                                                                 <button
-                                                                    onClick={() => {
-                                                                        setReaderLesson({ ...lesson, chapter_title: selectedCh?.title, subject_title: selectedSub?.name });
+                                                                    disabled={loadingLessonId === lesson.id}
+                                                                    onClick={async () => {
+                                                                        const full = await ensureLessonContent(lesson);
+                                                                        if (!full.content) { toast.info('Cette leçon n\'a pas encore de contenu texte'); return; }
+                                                                        setReaderLesson({ ...full, chapter_title: selectedCh?.title, subject_title: selectedSub?.name });
                                                                         // 💡 Astuce Progression : La lecture valide automatiquement la leçon dans le cursus
                                                                         markLessonDone(lesson.id, { silent: true });
                                                                     }}
-                                                                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition-all shadow-md shadow-indigo-950/40"
+                                                                    className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold transition-all shadow-md shadow-indigo-950/40 disabled:opacity-60"
                                                                 >
                                                                     <Maximize2 className="w-3.5 h-3.5" />
-                                                                    <span>Lire</span>
+                                                                    <span>{loadingLessonId === lesson.id ? 'Chargement...' : 'Lire'}</span>
                                                                 </button>
                                                             )}
 

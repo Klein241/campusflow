@@ -30,7 +30,7 @@ export const supabase: SupabaseClient = createClient(
             fetch: (url, options = {}) => {
                 if (typeof AbortController !== 'undefined') {
                     const controller = new AbortController();
-                    const timeoutId = setTimeout(() => controller.abort(), 10000);
+                    const timeoutId = setTimeout(() => controller.abort(), 30000);
                     const originalSignal = (options as any)?.signal;
                     if (originalSignal) {
                         originalSignal.addEventListener('abort', () => controller.abort());
