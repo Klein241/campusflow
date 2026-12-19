@@ -1089,12 +1089,13 @@ export function StudentCursus({ orgId, userId, userName, classroomId, filiereId,
                                     )}
 
                                     {subChapters.map((ch: any, ci: number) => {
-                                        const chLsns  = lessons.filter(l => l.chapter_id === ch.id);
-                                        const chExs   = exercises.filter(e => e.chapter_id === ch.id);
-                                        const chComp  = chLsns.filter(l => isLessonCompleted(l.id)).length;
-                                        const chPct   = chLsns.length > 0 ? (chComp / chLsns.length) * 100 : 0;
-                                        const chScore = getChapterScore(ch.id);
-                                        const chAvg   = chScore ? (chScore.score / chScore.max) * 20 : null;
+                                        const chLsns    = lessons.filter(l => l.chapter_id === ch.id);
+                                        const chExs     = exercises.filter(e => e.chapter_id === ch.id);
+                                        const chDoneExs = chExs.filter(e => getSubmission(e.id)).length;
+                                        const chComp    = chLsns.filter(l => isLessonCompleted(l.id)).length;
+                                        const chPct     = chLsns.length > 0 ? (chComp / chLsns.length) * 100 : 0;
+                                        const chScore   = getChapterScore(ch.id);
+                                        const chAvg     = chScore ? (chScore.score / chScore.max) * 20 : null;
                                         const chDrip  = isContentUnlocked(ch, new Date(), {
                                             enrolledAt: studentEnrollmentInfo.enrolledAt,
                                             durationMonths: studentEnrollmentInfo.durationMonths,
